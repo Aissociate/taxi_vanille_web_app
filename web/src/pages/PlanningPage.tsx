@@ -3,6 +3,7 @@ import { supabase } from '../lib/supabase';
 import { ChevronLeft, ChevronRight, Plus, Copy, Printer, X, RefreshCw, FileEdit, Send, Shield, Download, Upload, UserCheck, Trash2, CheckSquare, ArrowLeftRight, Undo2 } from 'lucide-react';
 import type { User } from '@supabase/supabase-js';
 import { mDateStr, mInputStr, mParts, mHour, mDow, mSameDay, mMidnightISO, mInputToISO, mMondayStr, mNoon, mAddDaysStr, MAYOTTE_OFFSET, fmtHM, fmtMonthYear } from '../lib/mayotte';
+import { MOTIFS_NON_REALISATION } from '../lib/motifNonRealisation';
 import { compterTrajets, etatTrajet, estRemplacement } from '../lib/statutCourse';
 
 type ViewMode = 'jour' | 'semaine' | 'mois' | 'liste';
@@ -201,6 +202,8 @@ export function PlanningPage({ user }: PlanningPageProps) {
   // Replacement state
   const [showReplace, setShowReplace] = useState(false);
   const [replaceChauffeurId, setReplaceChauffeurId] = useState('');
+  // Motif du remplacement (alimente les causes du tableau de bord).
+  const [replaceMotif, setReplaceMotif] = useState('');
 
   // Selection en lot (suppression par cases a cocher)
   const [selectMode, setSelectMode] = useState(false);
@@ -1315,7 +1318,7 @@ export function PlanningPage({ user }: PlanningPageProps) {
   }
 
   async function handleReplace() {
-    if (!editingCourse || !replaceChauffeurId) return;
+    if (!editingCourse || !replaceChauffeurId || !replaceMotif) return;
     const oldChauffeur = chauffeurs.find(c => c.id === editingCourse.chauffeur_id);
     const newChauffeur = chauffeurs.find(c => c.id === replaceChauffeurId);
     // Garde-fou : une course demarree ou terminee ne doit pas etre "remplacee"
@@ -1332,7 +1335,7 @@ export function PlanningPage({ user }: PlanningPageProps) {
     // consideree comme non modifiable.
     const { error: updErr, count: updCount } = await supabase
       .from('courses')
-      .update({ statut_realisation: 'remplace' }, { count: 'exact' })
+      .update({ statut_realisation: 'remplace', motif_non_realisation: replaceMotif }, { count: 'exact' })
       .eq('id', editingCourse.id)
       .or('statut_realisation.is.null,statut_realisation.neq.remplace');
     if (updErr) {
@@ -1370,7 +1373,7 @@ export function PlanningPage({ user }: PlanningPageProps) {
     });
     if (insErr) {
       // On tente de revenir en arriere pour ne pas laisser une course "fantome".
-      await supabase.from('courses').update({ statut_realisation: 'programme' }).eq('id', editingCourse.id);
+      await supabase.from('courses').update({ statut_realisation: 'programme', motif_non_realisation: null }).eq('id', editingCourse.id);
       console.error('[Planning] remplacement, creation du remplacant:', insErr);
       alert(`Remplacement impossible (creation du remplacant) : ${insErr.message}${insErr.code ? ` (code ${insErr.code})` : ''}`);
       return;
@@ -1379,6 +1382,7 @@ export function PlanningPage({ user }: PlanningPageProps) {
     setShowReplace(false);
     setShowForm(false);
     setReplaceChauffeurId('');
+    setReplaceMotif('');
     loadCourses();
   }
 
@@ -2302,13 +2306,17 @@ export function PlanningPage({ user }: PlanningPageProps) {
               planifies, remplacements, effectues. */}
           {(() => {
             const moisCourses = filteredCourses.filter(c => monthDays.some(md => isSameDay(parseCourseDate(c.date_heure), md)));
+            // Un chauffeur sans trajet planifie mais ayant fait des remplacements
+            // figure aussi au tableau (ticket du 05/10 : D16, 0 planifie et 259
+            // remplacements en septembre, n'apparaissait pas alors que le total
+            // comptait ses remplacements).
             const lignes_ = filteredChauffeurs
               .map(ch => ({ ch, st: compterTrajets(moisCourses.filter(c => c.chauffeur_id === ch.id)) }))
-              .filter(r => r.st.planifies > 0)
-              .sort((a, b) => b.st.planifies - a.st.planifies);
+              .filter(r => r.st.planifies > 0 || r.st.remplacements > 0)
+              .sort((a, b) => (b.st.planifies - a.st.planifies) || (b.st.remplacements - a.st.remplacements));
             const nonAffectees = compterTrajets(moisCourses.filter(c => !c.chauffeur_id));
             const tot = compterTrajets(moisCourses);
-            if (tot.planifies === 0) return null;
+            if (tot.planifies === 0 && tot.remplacements === 0) return null;
             const cellules = (st: typeof tot, couleur: string) => (
               <>
                 <td className={`px-3 py-1.5 text-center font-semibold ${couleur}`}>{st.planifies}</td>
@@ -3026,6 +3034,17 @@ export function PlanningPage({ user }: PlanningPageProps) {
                   })()}
                 </select>
               </div>
+              <div>
+                <label className="block text-xs font-semibold text-gray-500 uppercase mb-1.5">Motif</label>
+                <select
+                  value={replaceMotif}
+                  onChange={(e) => setReplaceMotif(e.target.value)}
+                  className="w-full px-3 py-2.5 border border-gray-200 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 outline-none"
+                >
+                  <option value="">Pourquoi le chauffeur prevu ne fait pas ce trajet ?</option>
+                  {MOTIFS_NON_REALISATION.map(m => <option key={m.value} value={m.value}>{m.label}</option>)}
+                </select>
+              </div>
               <div className="flex gap-3 pt-1">
                 <button
                   type="button"
@@ -3037,7 +3056,7 @@ export function PlanningPage({ user }: PlanningPageProps) {
                 <button
                   type="button"
                   onClick={handleReplace}
-                  disabled={!replaceChauffeurId}
+                  disabled={!replaceChauffeurId || !replaceMotif}
                   className="flex-1 px-3 py-2.5 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-300 disabled:cursor-not-allowed text-white rounded-xl text-sm font-medium transition-colors"
                 >
                   Confirmer
@@ -3178,7 +3197,7 @@ export function PlanningPage({ user }: PlanningPageProps) {
               </div>
               <div className="flex gap-3 pt-2">
                 {editingCourse && editingCourse.statut_realisation !== 'remplace' && (
-                  <button type="button" onClick={() => { setReplaceChauffeurId(''); setShowReplace(true); }} className="px-3 py-2 text-blue-600 border border-blue-200 rounded-xl text-sm font-medium hover:bg-blue-50 transition-colors flex items-center gap-1.5">
+                  <button type="button" onClick={() => { setReplaceChauffeurId(''); setReplaceMotif(''); setShowReplace(true); }} className="px-3 py-2 text-blue-600 border border-blue-200 rounded-xl text-sm font-medium hover:bg-blue-50 transition-colors flex items-center gap-1.5">
                     <RefreshCw className="w-3.5 h-3.5" /> Remplacer
                   </button>
                 )}

@@ -1,6 +1,7 @@
 import { useEffect, useState, useRef, useLayoutEffect } from 'react';
 import { LogOut, RefreshCw, ArrowLeft, Phone, Info, RotateCw, Contrast } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
+import { MOTIFS_NON_REALISATION, motifDepuisIncident } from '../../lib/motifNonRealisation';
 import { useAuth, clearAuth } from '../lib/store';
 import type { Chauffeur, Incident } from '../lib/types';
 import { mDateStr, mMidnightISO, mAddDaysStr, fmtHM, fmtDateLong } from '../../lib/mayotte';
@@ -88,6 +89,8 @@ export default function MobileCoordinatorPage({ onNavigate }: Props) {
   const [selectedIncident, setSelectedIncident] = useState<IncidentDetail | null>(null);
   const [replacementCourse, setReplacementCourse] = useState<CourseWithChauffeur | null>(null);
   const [availableDrivers, setAvailableDrivers] = useState<Chauffeur[]>([]);
+  // Motif du remplacement, prerempli depuis l'incident declare s'il y en a un.
+  const [motifRemplacement, setMotifRemplacement] = useState('');
   const [replacingDriver, setReplacingDriver] = useState(false);
   const [hasCreneaux, setHasCreneaux] = useState(false);
   // Position de scroll a restaurer apres un rafraichissement en arriere-plan.
@@ -205,6 +208,7 @@ export default function MobileCoordinatorPage({ onNavigate }: Props) {
 
   const handleStartReplacement = async (course: CourseWithChauffeur) => {
     setReplacementCourse(course);
+    setMotifRemplacement(motifDepuisIncident(course.incident?.type) || '');
     const dayStr = mDateStr(new Date());
     const startOfDay = mMidnightISO(dayStr);
     const endOfDay = mMidnightISO(mAddDaysStr(dayStr, 1));
@@ -235,13 +239,13 @@ export default function MobileCoordinatorPage({ onNavigate }: Props) {
   };
 
   const handleConfirmReplacement = async (newDriverId: string) => {
-    if (!replacementCourse || !chauffeur || replacingDriver) return;
+    if (!replacementCourse || !chauffeur || replacingDriver || !motifRemplacement) return;
     setReplacingDriver(true);
     try {
       // Update conditionnel + controle : si la course a deja ete remplacee (ou
       // n'existe plus), on n'insere PAS le remplacant (evite la course fantome).
       const { count } = await supabase.from('courses')
-        .update({ statut_realisation: 'remplace' }, { count: 'exact' })
+        .update({ statut_realisation: 'remplace', motif_non_realisation: motifRemplacement }, { count: 'exact' })
         .eq('id', replacementCourse.id).neq('statut_realisation', 'remplace');
       if (!count) { alert('Cette course a deja ete remplacee ou modifiee.'); setReplacementCourse(null); setAvailableDrivers([]); fetchAll(); return; }
       const { error: insErr } = await supabase.from('courses').insert({
@@ -261,7 +265,7 @@ export default function MobileCoordinatorPage({ onNavigate }: Props) {
       });
       if (insErr) {
         // Rollback pour ne pas laisser une course masquee sans remplacant.
-        await supabase.from('courses').update({ statut_realisation: 'programme' }).eq('id', replacementCourse.id);
+        await supabase.from('courses').update({ statut_realisation: 'programme', motif_non_realisation: null }).eq('id', replacementCourse.id);
         alert(`Remplacement impossible : ${insErr.message}`);
         return;
       }
@@ -349,6 +353,15 @@ export default function MobileCoordinatorPage({ onNavigate }: Props) {
             <p className="font-semibold mt-1">{formatTime(replacementCourse.date_heure)} - {replacementCourse.depart} → {replacementCourse.arrivee}</p>
             <p className="text-xs text-gray-500">Chauffeur: {replacementCourse.chauffeur?.prenom} {replacementCourse.chauffeur?.nom} ({replacementCourse.chauffeur?.code})</p>
           </div>
+          <p className="text-[10px] font-semibold text-gray-400 mb-2">MOTIF</p>
+          <select
+            value={motifRemplacement}
+            onChange={(e) => setMotifRemplacement(e.target.value)}
+            className={`w-full mb-4 bg-white border rounded-lg px-3 py-2.5 text-sm ${motifRemplacement ? 'border-gray-200' : 'border-red-300'}`}
+          >
+            <option value="">Choisir le motif...</option>
+            {MOTIFS_NON_REALISATION.map(m => <option key={m.value} value={m.value}>{m.label}</option>)}
+          </select>
           <p className="text-[10px] font-semibold text-gray-400 mb-2">CHAUFFEURS DISPONIBLES</p>
           {availableDrivers.length === 0 ? (
             <div className="bg-gray-100 rounded-lg p-4 text-center"><p className="text-sm text-gray-500">Aucun chauffeur disponible</p></div>
@@ -363,8 +376,8 @@ export default function MobileCoordinatorPage({ onNavigate }: Props) {
                       {driver.telephone && <a href={`tel:${driver.telephone}`} className="flex items-center gap-1 mt-0.5"><Phone size={10} className="text-blue-600" /><span className="text-[10px] text-blue-600">{driver.telephone}</span></a>}
                     </div>
                   </div>
-                  <button type="button" disabled={replacingDriver} onClick={() => handleConfirmReplacement(driver.id)} className="mt-3 w-full bg-gray-900 text-white rounded py-2 text-center text-sm font-semibold disabled:opacity-50 active:opacity-80">
-                    Assigner cette course
+                  <button type="button" disabled={replacingDriver || !motifRemplacement} onClick={() => handleConfirmReplacement(driver.id)} className="mt-3 w-full bg-gray-900 text-white rounded py-2 text-center text-sm font-semibold disabled:opacity-50 active:opacity-80">
+                    {motifRemplacement ? 'Assigner cette course' : "Choisissez d'abord le motif"}
                   </button>
                 </div>
               ))}

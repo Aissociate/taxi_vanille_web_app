@@ -3,7 +3,8 @@ import { supabase } from '../lib/supabase';
 import { downloadSpreadsheet, type CellValue } from '../lib/spreadsheetExport';
 import { StatsGraphiques } from '../components/StatsGraphiques';
 import { ControleDepartsGPS } from '../components/ControleDepartsGPS';
-import { compterTrajets } from '../lib/statutCourse';
+import { compterTrajets, etatTrajet } from '../lib/statutCourse';
+import { MOTIF_COULEURS, MOTIF_NON_RENSEIGNE, libelleMotif, motifDepuisIncident } from '../lib/motifNonRealisation';
 import { chargerTout, chargerCorrections, appliquerCorrections, dureeExecution, dureeValide, type ExecutionTrajet } from '../lib/dashboardData';
 import { AlertTriangle, Volume2, RefreshCw, X, Download, TrendingUp, TrendingDown, ChevronLeft, ChevronRight } from 'lucide-react';
 
@@ -24,6 +25,7 @@ interface CourseRow {
   depart?: string | null;
   passagers_depart?: number | null;
   passagers_arrivee?: number | null;
+  motif_non_realisation?: string | null;
 }
 
 interface ChauffeurRow {
@@ -59,6 +61,8 @@ export function DashboardPage() {
   const [lignes, setLignes] = useState<LigneRow[]>([]);
   const [selectedLigne, setSelectedLigne] = useState<string>('all');
   const [incidents, setIncidents] = useState<Incident[]>([]);
+  // Type de l'incident declare par le chauffeur, par course (repli du motif).
+  const [incidentParCourse, setIncidentParCourse] = useState<Map<string, string>>(new Map());
   // Executions de l'appli chauffeur, corrections "Stats par ligne" appliquees.
   const [executions, setExecutions] = useState<ExecutionTrajet[]>([]);
   const [exclus, setExclus] = useState<Set<string>>(new Set());
@@ -122,10 +126,10 @@ export function DashboardPage() {
     setLoading(true);
     setFetchError(null);
     try {
-      const cols = 'id, date_heure, statut_realisation, statut, statut_planification, chauffeur_id, montant, duree_minutes, notes, ligne_id, depart, passagers_depart, passagers_arrivee';
+      const cols = 'id, date_heure, statut_realisation, statut, statut_planification, chauffeur_id, montant, duree_minutes, notes, ligne_id, depart, passagers_depart, passagers_arrivee, motif_non_realisation';
       // Tout est pagine : une semaine toutes lignes depasse les 1000 lignes que
       // Supabase renvoie au maximum, et la coupe se faisait sans aucune erreur.
-      const [coursesData, prevData, chRes, lRes, incRes, execData, tpRes, corrections] = await Promise.all([
+      const [coursesData, prevData, chRes, lRes, incRes, execData, tpRes, corrections, incCoursesRes] = await Promise.all([
         chargerTout<CourseRow>((from, to) => supabase.from('courses').select(cols)
           .gte('date_heure', periodStart.toISOString())
           .lte('date_heure', periodEnd.toISOString())
@@ -151,6 +155,12 @@ export function DashboardPage() {
           .range(from, to)),
         supabase.from('tarif_plages').select('type_jour, heure_debut, heure_fin, tarif, ligne_id'),
         chargerCorrections(periodStart.toISOString(), periodEnd.toISOString()),
+        // Incidents declares dans l'appli chauffeur sur les courses de la periode
+        // (un jour de marge : l'incident peut etre declare avant le depart).
+        supabase.from('incidents').select('course_id, type')
+          .not('course_id', 'is', null)
+          .gte('created_at', new Date(periodStart.getTime() - 86400000).toISOString())
+          .lte('created_at', new Date(periodEnd.getTime() + 86400000).toISOString()),
       ]);
 
       if ([chRes, lRes, incRes, tpRes].some(r => r.error)) {
@@ -166,6 +176,10 @@ export function DashboardPage() {
       setExecutions(corr.executions);
       setExclus(corr.exclus);
       setTarifPlages(tpRes.data || []);
+      const parCourse = new Map<string, string>();
+      ((incCoursesRes.data as { course_id: string; type: string }[] | null) || [])
+        .forEach(i => { if (!parCourse.has(i.course_id)) parCourse.set(i.course_id, i.type); });
+      setIncidentParCourse(parCourse);
     } catch (err) {
       console.error('Dashboard load error:', err);
       setFetchError('Impossible de charger les donnees. Verifiez votre connexion.');
@@ -296,46 +310,53 @@ export function DashboardPage() {
 
   const maxCa = Math.max(...chartData.map(d => d.montant), 1);
 
-  const nonEffectues30j = useMemo(() => {
-    const all = incidents;
-    const motifs: Record<string, number> = {
-      'Voiture en panne': 0,
-      'Absence chauffeur': 0,
-      'Meteo / route bloquee': 0,
-      'Autre': 0,
-    };
-    all.forEach(c => {
-      const n = (c.notes || '').toLowerCase();
-      if (n.includes('panne')) motifs['Voiture en panne']++;
-      else if (n.includes('absent') || n.includes('absence')) motifs['Absence chauffeur']++;
-      else if (n.includes('meteo') || n.includes('route') || n.includes('bloque')) motifs['Meteo / route bloquee']++;
-      else motifs['Autre']++;
+  // Trajets non realises par le chauffeur prevu (jamais partis ou remplaces)
+  // sur la periode et la ligne affichees, avec leur motif : celui saisi au
+  // remplacement, sinon le type d'incident declare sur la course. La carte ne
+  // lisait que les courses au statut "incident", qui n'existe pas : toujours 0.
+  const motifDe = useMemo(() => (c: CourseRow): string =>
+    c.motif_non_realisation || motifDepuisIncident(incidentParCourse.get(c.id)) || MOTIF_NON_RENSEIGNE,
+  [incidentParCourse]);
+  const coursesNonRealisees = useMemo(() => filteredCourses.filter(c => {
+    const e = etatTrajet(c);
+    return e === 'non_effectue' || e === 'remplace';
+  }), [filteredCourses]);
+  const causesNonRealises = useMemo(() => {
+    const m = new Map<string, number>();
+    coursesNonRealisees.forEach(c => { const k = motifDe(c); m.set(k, (m.get(k) || 0) + 1); });
+    return [...m.entries()].sort((a, b) =>
+      (Number(a[0] === MOTIF_NON_RENSEIGNE) - Number(b[0] === MOTIF_NON_RENSEIGNE)) || (b[1] - a[1]));
+  }, [coursesNonRealisees, motifDe]);
+  const totalNonEff = coursesNonRealisees.length;
+  const causeMax = causesNonRealises.find(([k]) => k !== MOTIF_NON_RENSEIGNE);
+
+  // Tableau par chauffeur (ticket du 05/10 "faire un tableau des trajets non
+  // effectues par chauffeur") : memes compteurs que le planning et le recap,
+  // tous les chauffeurs de la periode, y compris ceux qui n'ont fait que des
+  // remplacements.
+  const tableauChauffeurs = useMemo(() => {
+    const parCh = new Map<string, CourseRow[]>();
+    filteredCourses.forEach(c => {
+      if (!c.chauffeur_id) return;
+      const l = parCh.get(c.chauffeur_id) || [];
+      l.push(c);
+      parCh.set(c.chauffeur_id, l);
     });
-    return motifs;
-  }, [incidents]);
-
-  const totalNonEff = Object.values(nonEffectues30j).reduce((s, v) => s + v, 0);
-  const causeMax = Object.entries(nonEffectues30j).sort((a, b) => b[1] - a[1])[0];
-  const motifColors: Record<string, string> = {
-    'Voiture en panne': 'bg-red-500',
-    'Absence chauffeur': 'bg-amber-500',
-    'Meteo / route bloquee': 'bg-sky-500',
-    'Autre': 'bg-gray-400',
-  };
-
-  const trajetsParChauffeur = useMemo(() => {
-    const map: Record<string, number> = {};
-    coursesRealisees.forEach(c => {
-      if (c.chauffeur_id) map[c.chauffeur_id] = (map[c.chauffeur_id] || 0) + 1;
-    });
-    return Object.entries(map)
-      .map(([id, count]) => ({ chauffeur: chauffeurs.find(ch => ch.id === id), count }))
-      .filter(x => x.chauffeur)
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 6);
-  }, [coursesRealisees, chauffeurs]);
-
-  const maxTrajets = trajetsParChauffeur.length > 0 ? trajetsParChauffeur[0].count : 1;
+    return [...parCh.entries()].map(([id, cs]) => {
+      const st = compterTrajets(cs);
+      const motifs = new Map<string, number>();
+      cs.forEach(c => {
+        const e = etatTrajet(c);
+        if (e !== 'non_effectue' && e !== 'remplace') return;
+        const k = motifDe(c);
+        if (k !== MOTIF_NON_RENSEIGNE) motifs.set(k, (motifs.get(k) || 0) + 1);
+      });
+      const motifPrincipal = [...motifs.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || null;
+      return { id, chauffeur: chauffeurs.find(ch => ch.id === id), st, motifPrincipal };
+    })
+      .filter(r => r.st.planifies > 0 || r.st.remplacements > 0)
+      .sort((a, b) => (b.st.nonEffectuesOuRemplaces - a.st.nonEffectuesOuRemplaces) || (b.st.planifies - a.st.planifies));
+  }, [filteredCourses, chauffeurs, motifDe]);
 
   const trajetsTheoriques = filteredCourses.length;
   const tauxRealisation = trajetsTheoriques > 0 ? (nbCoursesRealisees / trajetsTheoriques * 100) : 0;
@@ -383,16 +404,24 @@ export function DashboardPage() {
       ...chartData.map(d => [d.label, nf(d.montant)] as CellValue[]),
     ];
     const parChauffeur: CellValue[][] = [
-      ['Chauffeur', 'Courses realisees'],
-      ...trajetsParChauffeur.map(t => [
-        `${t.chauffeur?.code || ''} ${t.chauffeur?.nom || ''} ${t.chauffeur?.prenom || ''}`.trim(),
-        t.count,
+      ['Chauffeur', 'Planifies', 'Non effectues', 'Remplaces', '% non effectues ou remplaces', 'Remplacements', 'Effectues', 'Motif principal'],
+      ...tableauChauffeurs.map(t => [
+        t.chauffeur ? `${t.chauffeur.code} ${t.chauffeur.nom} ${t.chauffeur.prenom}`.trim() : 'Chauffeur inactif',
+        t.st.planifies, t.st.nonEffectues, t.st.remplaces,
+        t.st.planifies > 0 ? nf(t.st.tauxNonEffectues) : '',
+        t.st.remplacements, t.st.effectues,
+        t.st.nonEffectuesOuRemplaces > 0 ? libelleMotif(t.motifPrincipal) : '',
       ] as CellValue[]),
+    ];
+    const causes: CellValue[][] = [
+      ['Motif', 'Trajets non effectues ou remplaces'],
+      ...causesNonRealises.map(([m, n]) => [libelleMotif(m), n] as CellValue[]),
     ];
     downloadSpreadsheet(`Tableau_de_bord_${periodLabel.replace(/[^\w-]+/g, '_')}`, [
       { name: 'Synthese', rows: synthese },
       { name: 'Evolution', rows: evolution },
       { name: 'Par chauffeur', rows: parChauffeur },
+      { name: 'Causes', rows: causes },
     ]);
   }
 
@@ -616,54 +645,77 @@ export function DashboardPage() {
               </div>
             </div>
 
-            {/* Non effectues */}
+            {/* Non effectues ou remplaces, par motif */}
             <div className="col-span-2 card p-5">
-              <h3 className="section-label mb-4">Trajets non effectues - 30 j</h3>
+              <h3 className="section-label mb-4">Trajets non effectues ou remplaces - {ligneLabel} - {periodLabel}</h3>
               <div className="flex items-baseline gap-3 mb-1">
                 <span className="text-4xl font-black text-gray-900 tracking-tight">{totalNonEff}</span>
-                {causeMax && <span className="text-xs text-gray-500">{causeMax[0].toLowerCase()} = #1</span>}
+                {causeMax && <span className="text-xs text-gray-500">{libelleMotif(causeMax[0]).toLowerCase()} = #1</span>}
               </div>
-              <div className="space-y-3.5 mt-5">
-                {Object.entries(nonEffectues30j).map(([motif, count]) => (
-                  <div key={motif} className="flex items-center gap-3">
-                    <span className="text-xs text-gray-600 w-36 shrink-0 truncate">{motif}</span>
-                    <div className="flex-1 h-2 bg-gray-100 rounded-full overflow-hidden">
-                      <div
-                        className={`h-full rounded-full ${motifColors[motif] || 'bg-gray-400'} transition-all duration-500`}
-                        style={{ width: totalNonEff > 0 ? `${(count / totalNonEff) * 100}%` : '0%' }}
-                      />
+              {totalNonEff === 0 ? (
+                <p className="text-xs text-gray-400 mt-5">Aucun trajet non effectue ni remplace sur la periode.</p>
+              ) : (
+                <div className="space-y-3.5 mt-5">
+                  {causesNonRealises.map(([motif, count]) => (
+                    <div key={motif} className="flex items-center gap-3">
+                      <span className="text-xs text-gray-600 w-36 shrink-0 truncate">{libelleMotif(motif)}</span>
+                      <div className="flex-1 h-2 bg-gray-100 rounded-full overflow-hidden">
+                        <div
+                          className={`h-full rounded-full ${MOTIF_COULEURS[motif] || 'bg-gray-400'} transition-all duration-500`}
+                          style={{ width: `${(count / totalNonEff) * 100}%` }}
+                        />
+                      </div>
+                      <span className="text-xs font-semibold text-gray-700 w-8 text-right tabular-nums">{count}</span>
                     </div>
-                    <span className="text-xs font-semibold text-gray-700 w-6 text-right">{count}</span>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )}
+              <p className="text-[10px] text-gray-400 mt-4 leading-relaxed">
+                Motif saisi lors du remplacement (planning ou appli coordinateur), a defaut l'incident declare par le chauffeur sur ce trajet.
+              </p>
             </div>
           </div>
 
-          {/* Trajets par chauffeur */}
+          {/* Trajets non effectues par chauffeur */}
           <div className="card p-5">
-            <h3 className="section-label mb-5">
-              Trajets realises par chauffeur - {ligneLabel} - {periodLabel}
+            <h3 className="section-label mb-4">
+              Trajets par chauffeur - {ligneLabel} - {periodLabel}
             </h3>
-            {trajetsParChauffeur.length === 0 ? (
+            {tableauChauffeurs.length === 0 ? (
               <p className="text-sm text-gray-400 py-6 text-center">Aucun trajet pour cette periode</p>
             ) : (
-              <div className="space-y-3">
-                {trajetsParChauffeur.map(({ chauffeur, count }, idx) => (
-                  <div key={chauffeur!.id} className="flex items-center gap-4 animate-slide-up" style={{ animationDelay: `${idx * 50}ms` }}>
-                    <span className="text-sm font-semibold text-gray-900 w-48 shrink-0 truncate">
-                      <span className="inline-flex items-center justify-center w-6 h-5 rounded bg-gray-100 text-[10px] font-bold text-gray-600 mr-2">{chauffeur!.code}</span>
-                      {chauffeur!.nom} {chauffeur!.prenom}
-                    </span>
-                    <div className="flex-1 h-2.5 bg-gray-100 rounded-full overflow-hidden">
-                      <div
-                        className="h-full bg-gradient-to-r from-gray-700 to-gray-900 rounded-full transition-all duration-700"
-                        style={{ width: `${(count / maxTrajets) * 100}%` }}
-                      />
-                    </div>
-                    <span className="text-sm font-bold text-gray-700 w-10 text-right tabular-nums">{count}</span>
-                  </div>
-                ))}
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b border-gray-200 text-[10px] uppercase text-gray-500">
+                      <th className="text-left px-3 py-2 font-semibold">Chauffeur</th>
+                      <th className="text-center px-3 py-2 font-semibold" title="Trajets du planning, hors courses creees pour un remplacant">Planifies</th>
+                      <th className="text-center px-3 py-2 font-semibold" title="Programmes, jamais partis, non remplaces">Non effectues</th>
+                      <th className="text-center px-3 py-2 font-semibold" title="Repris par un remplacant">Remplaces</th>
+                      <th className="text-center px-3 py-2 font-semibold" title="(Non effectues + remplaces) / planifies">%</th>
+                      <th className="text-center px-3 py-2 font-semibold" title="Trajets assures a la place d'un autre chauffeur">Remplacements</th>
+                      <th className="text-center px-3 py-2 font-semibold" title="Termines, ou demarres sans avoir ete clotures">Effectues</th>
+                      <th className="text-left px-3 py-2 font-semibold">Motif principal</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-50">
+                    {tableauChauffeurs.map(({ id, chauffeur, st, motifPrincipal }) => (
+                      <tr key={id} className="hover:bg-gray-50">
+                        <td className="px-3 py-1.5 whitespace-nowrap">
+                          <span className="inline-flex items-center justify-center min-w-6 h-5 px-1 rounded bg-gray-100 text-[10px] font-bold text-gray-600 mr-2">{chauffeur?.code || '?'}</span>
+                          <span className="text-xs text-gray-800">{chauffeur ? `${chauffeur.nom} ${chauffeur.prenom}` : 'Chauffeur inactif'}</span>
+                        </td>
+                        <td className="px-3 py-1.5 text-center font-semibold text-gray-900">{st.planifies}</td>
+                        <td className={`px-3 py-1.5 text-center ${st.nonEffectues > 0 ? 'text-red-600 font-medium' : 'text-gray-300'}`}>{st.nonEffectues}</td>
+                        <td className={`px-3 py-1.5 text-center ${st.remplaces > 0 ? 'text-orange-600 font-medium' : 'text-gray-300'}`}>{st.remplaces}</td>
+                        <td className={`px-3 py-1.5 text-center ${st.tauxNonEffectues > 10 ? 'text-red-600 font-medium' : 'text-gray-500'}`}>{st.planifies > 0 ? `${st.tauxNonEffectues.toFixed(1)} %` : '-'}</td>
+                        <td className={`px-3 py-1.5 text-center ${st.remplacements > 0 ? 'text-amber-600 font-medium' : 'text-gray-300'}`}>{st.remplacements}</td>
+                        <td className="px-3 py-1.5 text-center font-semibold text-emerald-700">{st.effectues}</td>
+                        <td className="px-3 py-1.5 text-xs text-gray-600">{st.nonEffectuesOuRemplaces > 0 ? libelleMotif(motifPrincipal) : ''}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             )}
           </div>
