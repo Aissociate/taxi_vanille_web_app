@@ -5,7 +5,34 @@ import { Users, Save } from 'lucide-react';
 export function ParamChauffeursPage() {
   const [chauffeurs, setChauffeurs] = useState<Array<{ id: string; nom: string; prenom: string; statut: string }>>([]);
 
-  useEffect(() => { loadChauffeurs(); }, []);
+  // Interrupteur global : les coordinateurs peuvent-ils remplacer un chauffeur
+  // depuis l'app ? (ticket 12/11/2026). Refus aussi applique en base.
+  const [peutRemplacer, setPeutRemplacer] = useState<boolean | null>(null);
+  const [savingReglage, setSavingReglage] = useState(false);
+
+  useEffect(() => { loadChauffeurs(); loadReglages(); }, []);
+
+  async function loadReglages() {
+    const { data } = await supabase.from('reglages_app').select('coordinateur_peut_remplacer').maybeSingle();
+    setPeutRemplacer(data ? data.coordinateur_peut_remplacer !== false : true);
+  }
+
+  async function togglePeutRemplacer() {
+    if (peutRemplacer === null || savingReglage) return;
+    const next = !peutRemplacer;
+    setSavingReglage(true);
+    const { data: userData } = await supabase.auth.getUser();
+    const { data, error } = await supabase.from('reglages_app')
+      .update({ coordinateur_peut_remplacer: next, updated_at: new Date().toISOString(), updated_by: userData.user?.id ?? null })
+      .eq('id', true)
+      .select('coordinateur_peut_remplacer');
+    setSavingReglage(false);
+    if (error || !data || data.length === 0) {
+      alert('Modification impossible : seul un administrateur peut changer ce reglage.');
+      return;
+    }
+    setPeutRemplacer(data[0].coordinateur_peut_remplacer);
+  }
 
   async function loadChauffeurs() {
     const { data } = await supabase.from('chauffeurs').select('id, nom, prenom, statut').order('nom');
@@ -23,6 +50,25 @@ export function ParamChauffeursPage() {
       <div>
         <h1 className="text-2xl font-bold text-gray-900">Parametrage Chauffeurs</h1>
         <p className="text-gray-500 mt-1">Gestion rapide des statuts</p>
+      </div>
+
+      <div className="bg-white rounded-xl border border-gray-100 shadow-sm p-5 flex items-center justify-between gap-4">
+        <div>
+          <p className="text-sm font-semibold text-gray-900">Les coordinateurs peuvent remplacer un chauffeur</p>
+          <p className="text-xs text-gray-500 mt-1">
+            Bouton « Remplacer » dans l'application coordinateur. Desactive, seuls le back office et l'exploitation changent les affectations.
+          </p>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={!!peutRemplacer}
+          disabled={peutRemplacer === null || savingReglage}
+          onClick={togglePeutRemplacer}
+          className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 ${peutRemplacer ? 'bg-emerald-500' : 'bg-gray-300'}`}
+        >
+          <span className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${peutRemplacer ? 'translate-x-5' : 'translate-x-0.5'}`} />
+        </button>
       </div>
 
       {chauffeurs.length === 0 ? (

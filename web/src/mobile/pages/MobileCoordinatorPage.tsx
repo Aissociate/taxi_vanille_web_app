@@ -93,6 +93,10 @@ export default function MobileCoordinatorPage({ onNavigate }: Props) {
   const [motifRemplacement, setMotifRemplacement] = useState('');
   const [replacingDriver, setReplacingDriver] = useState(false);
   const [hasCreneaux, setHasCreneaux] = useState(false);
+  // Interrupteur global du back office (Parametrage > Chauffeurs) : la direction
+  // peut retirer aux coordinateurs le droit de remplacer un chauffeur. Le refus
+  // est aussi applique en base (trigger), ce masquage n'est que l'affichage.
+  const [peutRemplacer, setPeutRemplacer] = useState(true);
   // Position de scroll a restaurer apres un rafraichissement en arriere-plan.
   const pendingScrollRef = useRef<number | null>(null);
 
@@ -138,7 +142,7 @@ export default function MobileCoordinatorPage({ onNavigate }: Props) {
     const startOfDay = mMidnightISO(dayStr);
     const endOfDay = mMidnightISO(mAddDaysStr(dayStr, 1));
 
-    const [coursesRes, incidentsRes, creneauxRes] = await Promise.all([
+    const [coursesRes, incidentsRes, creneauxRes, reglagesRes] = await Promise.all([
       // Drafts and replaced courses are hidden (the replacement course is shown)
       supabase.from('courses').select(`*, chauffeur:chauffeurs!courses_chauffeur_id_fkey(${CHAUFFEUR_PUBLIC_COLS}), ligne:lignes(*)`)
         .neq('chauffeur_id', chauffeur.id)
@@ -151,8 +155,11 @@ export default function MobileCoordinatorPage({ onNavigate }: Props) {
         .eq('coordinateur_id', chauffeur.id)
         .or('is_brouillon.is.null,is_brouillon.eq.false')
         .lte('date_debut', endOfDay).gte('date_fin', startOfDay),
+      supabase.from('reglages_app').select('coordinateur_peut_remplacer').maybeSingle(),
     ]);
 
+    // Reglage illisible (reseau) : on garde la derniere valeur connue.
+    if (!reglagesRes.error && reglagesRes.data) setPeutRemplacer(reglagesRes.data.coordinateur_peut_remplacer !== false);
     const creneaux = creneauxRes.data || [];
     // Rafraichissement en arriere-plan : on memorise la position de scroll pour
     // la restaurer apres le re-rendu (ne pas remonter en haut de l'ecran).
@@ -244,9 +251,14 @@ export default function MobileCoordinatorPage({ onNavigate }: Props) {
     try {
       // Update conditionnel + controle : si la course a deja ete remplacee (ou
       // n'existe plus), on n'insere PAS le remplacant (evite la course fantome).
-      const { count } = await supabase.from('courses')
+      const { count, error: updErr } = await supabase.from('courses')
         .update({ statut_realisation: 'remplace', motif_non_realisation: motifRemplacement }, { count: 'exact' })
         .eq('id', replacementCourse.id).neq('statut_realisation', 'remplace');
+      if (updErr) {
+        // Ex. remplacements desactives par la direction (refus du trigger en base).
+        alert(updErr.message.includes('desactives') ? 'Les remplacements sont desactives par la direction. Contactez l\'exploitation.' : `Remplacement impossible : ${updErr.message}`);
+        setReplacementCourse(null); setAvailableDrivers([]); fetchAll(); return;
+      }
       if (!count) { alert('Cette course a deja ete remplacee ou modifiee.'); setReplacementCourse(null); setAvailableDrivers([]); fetchAll(); return; }
       const { error: insErr } = await supabase.from('courses').insert({
         date_heure: replacementCourse.date_heure,
@@ -467,10 +479,10 @@ export default function MobileCoordinatorPage({ onNavigate }: Props) {
                     <Info size={12} className="text-red-600" />
                     <span className="text-[10px] font-semibold text-red-600">{getIncidentLabel(course.incident!.type)}</span>
                   </button>
-                  <button type="button" onClick={() => handleStartReplacement(course)} className="bg-gray-900 text-white rounded py-2 px-3 flex items-center gap-1">
+                  {peutRemplacer && <button type="button" onClick={() => handleStartReplacement(course)} className="bg-gray-900 text-white rounded py-2 px-3 flex items-center gap-1">
                     <RotateCw size={12} />
                     <span className="text-xs font-semibold">Remplacer</span>
-                  </button>
+                  </button>}
                 </div>
               )}
               {!hasActiveIncident && !isReplaced && !isDone && (
@@ -484,10 +496,10 @@ export default function MobileCoordinatorPage({ onNavigate }: Props) {
                       <span className="text-[10px] font-semibold text-green-700">Confirmer depart</span>
                     </button>
                   )}
-                  <button type="button" onClick={() => handleStartReplacement(course)} className="bg-gray-900 text-white rounded py-2 px-3 flex items-center gap-1">
+                  {peutRemplacer && <button type="button" onClick={() => handleStartReplacement(course)} className="bg-gray-900 text-white rounded py-2 px-3 flex items-center gap-1">
                     <RotateCw size={12} />
                     <span className="text-xs font-semibold">Remplacer</span>
-                  </button>
+                  </button>}
                 </div>
               )}
             </div>
