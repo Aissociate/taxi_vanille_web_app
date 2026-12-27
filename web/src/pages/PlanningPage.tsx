@@ -450,7 +450,10 @@ export function PlanningPage({ user }: PlanningPageProps) {
     setDupChauffeurFilter('');
     setDupLigneFilter('');
     setDupTargetDates([]);
-    setDupCalMonth(new Date(currentDate.getFullYear(), currentDate.getMonth(), 1));
+    // Ancre a MIDI : le titre du mois est lu en heure de Mayotte. A minuit local,
+    // un PC a l'est de Mayotte (La Reunion, UTC+4) affichait le mois precedent.
+    const cur = mParts(currentDate);
+    setDupCalMonth(new Date(cur.y, cur.mo, 1, 12));
     setDupSelectedAstrIds(new Set());
     setDupSelectedCrenIds(new Set());
     // Pre-select all duplicable courses in current view
@@ -2890,9 +2893,9 @@ export function PlanningPage({ user }: PlanningPageProps) {
                 <div className="border border-gray-200 rounded-lg p-3">
                   {/* Navigation mois */}
                   <div className="flex items-center justify-between mb-2">
-                    <button type="button" onClick={() => setDupCalMonth(new Date(dupCalMonth.getFullYear(), dupCalMonth.getMonth() - 1, 1))} className="p-1 rounded hover:bg-gray-100 text-gray-500"><ChevronLeft className="w-4 h-4" /></button>
+                    <button type="button" onClick={() => setDupCalMonth(new Date(dupCalMonth.getFullYear(), dupCalMonth.getMonth() - 1, 1, 12))} className="p-1 rounded hover:bg-gray-100 text-gray-500"><ChevronLeft className="w-4 h-4" /></button>
                     <span className="text-xs font-semibold text-gray-700 capitalize">{fmtMonthYear(dupCalMonth)}</span>
-                    <button type="button" onClick={() => setDupCalMonth(new Date(dupCalMonth.getFullYear(), dupCalMonth.getMonth() + 1, 1))} className="p-1 rounded hover:bg-gray-100 text-gray-500"><ChevronRight className="w-4 h-4" /></button>
+                    <button type="button" onClick={() => setDupCalMonth(new Date(dupCalMonth.getFullYear(), dupCalMonth.getMonth() + 1, 1, 12))} className="p-1 rounded hover:bg-gray-100 text-gray-500"><ChevronRight className="w-4 h-4" /></button>
                   </div>
                   {/* Entetes jours */}
                   <div className="grid grid-cols-7 gap-1 mb-1">
